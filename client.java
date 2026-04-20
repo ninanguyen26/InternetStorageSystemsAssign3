@@ -1,9 +1,10 @@
 /**
  * CIS4930 Internet Storage Systems - Programming Assignment #3
- * Client: connects to the server, generates a random file ordering, then runs
- *         5 round-trip measurements for each batch size (1, 2, and 3).
- *         Statistics (min, mean, max, std-dev) are printed automatically
- *         after every 5 attempts. The user can also type "bye" to disconnect.
+ * Client: connects to the server, generates a random file ordering, and runs
+ *         one round-trip measurement per SEND command for batch sizes 1, 2, 3.
+ *         Statistics (min, mean, max, std-dev) are accumulated per batch size
+ *         and printed once at least 5 successful attempts are collected.
+ *         The user can also type "bye" to disconnect.
  *
  * to compile: javac server.java client.java
  * to run:     java client [serverURL] [port_number]
@@ -13,11 +14,13 @@ import java.net.*;
 import java.io.*;
 import java.util.Arrays;
 import java.util.Random;
+import java.util.UUID;
 
 public class client {
 
     // Local folder where received files are saved.
-    private static final String SAVE_DIRECTORY       = "./received_files/";
+    // Use a per-process subdirectory to avoid file-lock collisions across clients.
+    private static final String SAVE_DIRECTORY       = buildSaveDirectory();
 
     // Total number of BMP files available on the server (PA#2 5 + 5 new).
     private static final int    TOTAL_FILES           = 10;
@@ -25,14 +28,27 @@ public class client {
     // Number of round-trip measurements per batch-size experiment.
     private static final int    MEASUREMENTS_PER_RUN  = 5;
 
-    // Batch sizes to test.
-    private static final int[]  BATCH_SIZES           = {1, 2, 3};
+    // Valid batch sizes required by the assignment spec.
+    private static final int    MIN_BATCH_SIZE         = 1;
+    private static final int    MAX_BATCH_SIZE         = 3;
 
     // Network / IO handles.
     private Socket           socket;
     private DataInputStream  dataIn;
     private DataOutputStream dataOut;
     private BufferedReader   userInput;
+
+    // Running statistics per batch size (index 1..3 used).
+    private final int[]    successfulCounts = new int[MAX_BATCH_SIZE + 1];
+    private final int[]    totalAttempts    = new int[MAX_BATCH_SIZE + 1];
+    private final double[] minRTTByBatch    = new double[MAX_BATCH_SIZE + 1];
+    private final double[] maxRTTByBatch    = new double[MAX_BATCH_SIZE + 1];
+    private final double[] sumRTTByBatch    = new double[MAX_BATCH_SIZE + 1];
+    private final double[] sumSqRTTByBatch  = new double[MAX_BATCH_SIZE + 1];
+
+    private static String buildSaveDirectory() {
+        return "./received_files/client_" + UUID.randomUUID().toString() + "/";
+    }
 
     // Constructor – drives the entire client session.
     public client(String serverURL, int port) {
@@ -56,6 +72,11 @@ public class client {
             // Receive and display the greeting.
             String hello = dataIn.readUTF();
             System.out.println("Server: " + hello + "\n");
+
+            for (int b = MIN_BATCH_SIZE; b <= MAX_BATCH_SIZE; b++) {
+                minRTTByBatch[b] = Double.MAX_VALUE;
+                maxRTTByBatch[b] = Double.NEGATIVE_INFINITY;
+            }
 
             // Generate a random ordering of all 10 file names (Fisher-Yates).
             String[] randomOrder = generateRandomOrder();
@@ -86,9 +107,8 @@ public class client {
                         System.out.println("Invalid batch size. Please enter 1, 2, or 3.\n");
                         continue;
                     }
-                    // Run MEASUREMENTS_PER_RUN timed experiments for this batch size.
-                    // Each experiment transfers ALL 10 BMPs in groups of batchSize.
-                    runExperiment(batchSize, randomOrder);
+                    // Run exactly one timed attempt for this batch size.
+                    runSingleAttempt(batchSize, randomOrder);
 
                 } else {
                     System.out.println("Unknown command: " + line);
@@ -120,7 +140,7 @@ public class client {
         if (line == null) return -1;
         try {
             int n = Integer.parseInt(line.trim());
-            return (n >= 1) ? n : -1;
+            return (n >= MIN_BATCH_SIZE && n <= MAX_BATCH_SIZE) ? n : -1;
         } catch (NumberFormatException e) {
             return -1;
         }
@@ -155,101 +175,104 @@ public class client {
     }
 
     /**
-     * Runs MEASUREMENTS_PER_RUN timed experiments for the given batchSize.
-     * After all attempts the statistics are printed automatically.
+     * Runs one timed attempt for the given batchSize and updates cumulative
+     * statistics for that batch size. Statistics are printed once at least
+     * MEASUREMENTS_PER_RUN successful attempts are available.
      *
      * Each attempt transfers ALL 10 BMP files from the server:
      *   - Files are sent in groups of batchSize (last group may be smaller).
      *   - The timer covers the entire 10-file transfer, not a single group.
      *   - Example with batchSize=3: groups are [3 files, 3 files, 3 files, 1 file].
      *
-     * @param batchSize   number of files per individual SEND request (1–10)
+     * @param batchSize   number of files per individual SEND request (1-3)
      * @param randomOrder shuffled array of all 10 file names
      */
-    private void runExperiment(int batchSize, String[] randomOrder) throws IOException {
+    private void runSingleAttempt(int batchSize, String[] randomOrder) throws IOException {
         int numGroups = (int) Math.ceil((double) TOTAL_FILES / batchSize);
+        totalAttempts[batchSize]++;
+        int attemptNumber = totalAttempts[batchSize];
 
         System.out.println("\n========================================");
         System.out.printf(" Experiment: batch size = %d%n", batchSize);
         System.out.printf(" %d files per SEND, %d SEND(s) per attempt%n",
                 batchSize, numGroups);
-        System.out.printf(" %d attempts total%n", MEASUREMENTS_PER_RUN);
+        System.out.printf(" Attempt #%d for this batch size%n", attemptNumber);
         System.out.println("========================================");
 
-        double minRTT   = Double.MAX_VALUE;
-        double maxRTT   = Double.NEGATIVE_INFINITY;
-        double sumRTT   = 0.0;
-        double sumSqRTT = 0.0;
-        int    counted  = 0;   // successful attempts
+        System.out.printf("%nAttempt %d - transferring all %d files in groups of %d...%n",
+                attemptNumber, TOTAL_FILES, batchSize);
 
-        for (int attempt = 1; attempt <= MEASUREMENTS_PER_RUN; attempt++) {
-            System.out.printf("%nAttempt %d – transferring all %d files in groups of %d...%n",
-                    attempt, TOTAL_FILES, batchSize);
+        // ---- start RTT timer (covers the full 10-file transfer) ----
+        long startNano = System.nanoTime();
 
-            // ---- start RTT timer (covers the full 10-file transfer) ----
-            long startNano = System.nanoTime();
+        boolean attemptOk = true;
+        int fileIdx = 0; // index into randomOrder for this attempt
 
-            boolean attemptOk = true;
-            int fileIdx = 0; // index into randomOrder for this attempt
+        // Loop until all 10 files have been requested.
+        while (fileIdx < TOTAL_FILES) {
+            // Build next group (may be smaller than batchSize for the last group).
+            int groupSize = Math.min(batchSize, TOTAL_FILES - fileIdx);
+            String[] groupFiles = new String[groupSize];
+            for (int i = 0; i < groupSize; i++) {
+                groupFiles[i] = randomOrder[fileIdx++];
+            }
 
-            // Loop until all 10 files have been requested.
-            while (fileIdx < TOTAL_FILES) {
-                // Build next group (may be smaller than batchSize for the last group).
-                int groupSize = Math.min(batchSize, TOTAL_FILES - fileIdx);
-                String[] groupFiles = new String[groupSize];
-                for (int i = 0; i < groupSize; i++) {
-                    groupFiles[i] = randomOrder[fileIdx++];
-                }
+            System.out.printf("  Requesting group %s%n", Arrays.toString(groupFiles));
 
-                System.out.printf("  Requesting group %s%n", Arrays.toString(groupFiles));
+            // Send "SEND" + groupSize + file names for this group.
+            dataOut.writeUTF("SEND");
+            dataOut.writeInt(groupSize);
+            for (String fname : groupFiles) {
+                dataOut.writeUTF(fname);
+            }
+            dataOut.flush();
 
-                // Send "SEND" + groupSize + file names for this group.
-                dataOut.writeUTF("SEND");
-                dataOut.writeInt(groupSize);
-                for (String fname : groupFiles) {
-                    dataOut.writeUTF(fname);
-                }
-                dataOut.flush();
+            // Receive every file in this group.
+            for (int i = 0; i < groupSize; i++) {
+                String status = dataIn.readUTF();
 
-                // Receive every file in this group.
-                for (int i = 0; i < groupSize; i++) {
-                    String status = dataIn.readUTF();
-
-                    if (status.equals("FILE_FOUND")) {
-                        String receivedName = dataIn.readUTF();
-                        if (!receiveFile(receivedName)) {
-                            attemptOk = false;
-                        }
-                    } else if (status.equals("FILE_ERROR")) {
-                        String errMsg = dataIn.readUTF();
-                        System.out.println("  Error from server: " + errMsg);
-                        attemptOk = false;
-                    } else {
-                        System.out.println("  Unexpected server response: " + status);
+                if (status.equals("FILE_FOUND")) {
+                    String receivedName = dataIn.readUTF();
+                    if (!receiveFile(receivedName)) {
                         attemptOk = false;
                     }
+                } else if (status.equals("FILE_ERROR")) {
+                    String errMsg = dataIn.readUTF();
+                    System.out.println("  Error from server: " + errMsg);
+                    attemptOk = false;
+                } else {
+                    System.out.println("  Unexpected server response: " + status);
+                    attemptOk = false;
                 }
-            } // end while (all 10 files sent)
-
-            // ---- stop RTT timer ----
-            long endNano = System.nanoTime();
-            double rttMs = (endNano - startNano) / 1_000_000.0;
-
-            System.out.printf("  RTT (all %d files): %.3f ms%n", TOTAL_FILES, rttMs);
-
-            if (attemptOk) {
-                counted++;
-                sumRTT   += rttMs;
-                sumSqRTT += rttMs * rttMs;
-                if (rttMs < minRTT) minRTT = rttMs;
-                if (rttMs > maxRTT) maxRTT = rttMs;
-            } else {
-                System.out.println("  Attempt had errors – excluded from statistics.");
             }
+        } // end while (all 10 files sent)
+
+        // ---- stop RTT timer ----
+        long endNano = System.nanoTime();
+        double rttMs = (endNano - startNano) / 1_000_000.0;
+
+        System.out.printf("  RTT (all %d files): %.3f ms%n", TOTAL_FILES, rttMs);
+
+        if (attemptOk) {
+            successfulCounts[batchSize]++;
+            sumRTTByBatch[batchSize] += rttMs;
+            sumSqRTTByBatch[batchSize] += rttMs * rttMs;
+            if (rttMs < minRTTByBatch[batchSize]) minRTTByBatch[batchSize] = rttMs;
+            if (rttMs > maxRTTByBatch[batchSize]) maxRTTByBatch[batchSize] = rttMs;
+        } else {
+            System.out.println("  Attempt had errors - excluded from statistics.");
         }
 
-        // Statistics are printed automatically after all attempts.
-        printStatistics(counted, batchSize, minRTT, maxRTT, sumRTT, sumSqRTT);
+        int successCount = successfulCounts[batchSize];
+        if (successCount >= MEASUREMENTS_PER_RUN) {
+            printStatistics(successCount, batchSize,
+                    minRTTByBatch[batchSize], maxRTTByBatch[batchSize],
+                    sumRTTByBatch[batchSize], sumSqRTTByBatch[batchSize]);
+        } else {
+            int remaining = MEASUREMENTS_PER_RUN - successCount;
+            System.out.printf("Need %d more successful attempt(s) for batch size %d to print stats.%n%n",
+                    remaining, batchSize);
+        }
     }
 
     /**
@@ -261,30 +284,61 @@ public class client {
      * @return true if received and saved without error
      */
     private boolean receiveFile(String fileName) {
+        FileOutputStream fos = null;
+        boolean writeOk = true;
         try {
             long fileSize = dataIn.readLong();
             System.out.printf("  Receiving '%s' (%d bytes)...%n", fileName, fileSize);
 
             File outFile = new File(SAVE_DIRECTORY + fileName);
-            try (FileOutputStream fos = new FileOutputStream(outFile)) {
-                byte[] buffer    = new byte[4096];
-                long   remaining = fileSize;
-                while (remaining > 0) {
-                    int toRead    = (int) Math.min(buffer.length, remaining);
-                    int bytesRead = dataIn.read(buffer, 0, toRead);
-                    if (bytesRead == -1) {
-                        throw new IOException("Stream ended before all bytes were received.");
-                    }
-                    fos.write(buffer, 0, bytesRead);
-                    remaining -= bytesRead;
-                }
+            try {
+                fos = new FileOutputStream(outFile);
+            } catch (IOException e) {
+                // Keep reading network bytes so protocol stays aligned.
+                writeOk = false;
+                System.out.println("  Could not open local file '" + fileName + "' for writing: "
+                        + e.getMessage());
             }
-            System.out.printf("  Saved '%s' to %s%n", fileName, SAVE_DIRECTORY);
-            return true;
+
+            byte[] buffer    = new byte[4096];
+            long   remaining = fileSize;
+            while (remaining > 0) {
+                int toRead    = (int) Math.min(buffer.length, remaining);
+                int bytesRead = dataIn.read(buffer, 0, toRead);
+                if (bytesRead == -1) {
+                    throw new IOException("Stream ended before all bytes were received.");
+                }
+
+                if (writeOk && fos != null) {
+                    try {
+                        fos.write(buffer, 0, bytesRead);
+                    } catch (IOException e) {
+                        // Continue draining incoming bytes to avoid stream corruption.
+                        writeOk = false;
+                        System.out.println("  Local write failed for '" + fileName + "': "
+                                + e.getMessage());
+                        try { fos.close(); } catch (IOException closeErr) { /* ignore */ }
+                        fos = null;
+                    }
+                }
+
+                remaining -= bytesRead;
+            }
+
+            if (writeOk) {
+                System.out.printf("  Saved '%s' to %s%n", fileName, SAVE_DIRECTORY);
+                return true;
+            }
+            System.out.printf("  Finished receiving '%s' but did not save locally.%n", fileName);
+            return false;
 
         } catch (IOException e) {
             System.out.println("  Error receiving '" + fileName + "': " + e.getMessage());
             return false;
+        } finally {
+            if (fos != null) {
+                try { fos.close(); } catch (IOException e) { /* ignore */ }
+            }
         }
     }
 
