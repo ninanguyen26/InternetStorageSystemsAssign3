@@ -28,12 +28,6 @@ public class client {
     // Batch sizes to test.
     private static final int[]  BATCH_SIZES           = {1, 2, 3};
 
-    // All file names available on the server.
-    private static final String[] FILE_NAMES = {
-        "sample01.bmp", "sample02.bmp", "sample03.bmp", "sample04.bmp", "sample05.bmp",
-        "sample06.bmp", "sample07.bmp", "sample08.bmp", "sample09.bmp", "sample10.bmp"
-    };
-
     // Network / IO handles.
     private Socket           socket;
     private DataInputStream  dataIn;
@@ -71,7 +65,7 @@ public class client {
             // Interactive command loop.
             printHelp();
             while (true) {
-                System.out.print("Enter command ('SEND <batch_size>', or 'bye'): ");
+                System.out.print("Enter command ('SEND' or 'bye'): ");
                 String line = userInput.readLine();
                 if (line == null) line = "bye";
                 line = line.trim();
@@ -85,18 +79,19 @@ public class client {
                     System.out.println("exit");
                     break;
 
-                } else if (line.toUpperCase().startsWith("SEND")) {
-                    // Parse batch size from "SEND <n>".
-                    int batchSize = parseBatchSize(line);
+                } else if (line.equalsIgnoreCase("SEND")) {
+                    // Batch size is entered on a separate prompt.
+                    int batchSize = promptBatchSize();
                     if (batchSize < 1) {
                         System.out.println("Invalid batch size. Please enter 1, 2, or 3.\n");
                         continue;
                     }
-                    // Run MEASUREMENTS_PER_RUN timed round-trips for this batch size.
+                    // Run MEASUREMENTS_PER_RUN timed experiments for this batch size.
+                    // Each experiment transfers ALL 10 BMPs in groups of batchSize.
                     runExperiment(batchSize, randomOrder);
 
                 } else {
-                    System.out.println("Unknown command. " + line);
+                    System.out.println("Unknown command: " + line);
                     printHelp();
                 }
             }
@@ -111,21 +106,20 @@ public class client {
     /** Prints a short usage hint. */
     private void printHelp() {
         System.out.println("Commands:");
-        System.out.println("  SEND 1   – run 5 RTT measurements with batch size 1");
-        System.out.println("  SEND 2   – run 5 RTT measurements with batch size 2");
-        System.out.println("  SEND 3   – run 5 RTT measurements with batch size 3");
-        System.out.println("  bye      – disconnect from server\n");
+        System.out.println("  SEND  – transfer all 10 BMPs (you will be prompted for batch size)");
+        System.out.println("  bye   – disconnect from server\n");
     }
 
     /**
-     * Parses the batch size integer from a command string like "SEND 2".
-     * Returns -1 if the value is missing or invalid.
+     * Prompts the user to enter a batch size (1, 2, or 3) on a separate line.
+     * Returns -1 if the value is missing or out of range.
      */
-    private int parseBatchSize(String command) {
-        String[] parts = command.trim().split("\\s+");
-        if (parts.length < 2) return -1;
+    private int promptBatchSize() throws IOException {
+        System.out.print("Enter batch size (1, 2, or 3): ");
+        String line = userInput.readLine();
+        if (line == null) return -1;
         try {
-            int n = Integer.parseInt(parts[1]);
+            int n = Integer.parseInt(line.trim());
             return (n >= 1) ? n : -1;
         } catch (NumberFormatException e) {
             return -1;
@@ -133,103 +127,124 @@ public class client {
     }
 
     /**
-     * Produces a random permutation of FILE_NAMES using the Fisher-Yates
-     * shuffle with a seeded Random so each client gets its own unique order.
+     * Implements a random number generator that produces a random sequence of
+     * integers 1–10 (Fisher-Yates shuffle), then maps each number to its
+     * corresponding BMP file name (e.g. 7 → "sample07.bmp").
+     * Each client gets a different ordering on every run.
      */
     private String[] generateRandomOrder() {
-        String[] order = Arrays.copyOf(FILE_NAMES, FILE_NAMES.length);
-        Random rand = new Random(); // unseeded → different on each run
-        for (int i = order.length - 1; i > 0; i--) {
-            int j   = rand.nextInt(i + 1);
-            String tmp = order[i];
-            order[i]   = order[j];
-            order[j]   = tmp;
+        // Step 1: build an integer sequence 1–10.
+        int[] sequence = new int[TOTAL_FILES];
+        for (int i = 0; i < TOTAL_FILES; i++) sequence[i] = i + 1;
+
+        // Step 2: shuffle the sequence (Fisher-Yates).
+        Random rand = new Random();
+        for (int i = sequence.length - 1; i > 0; i--) {
+            int j    = rand.nextInt(i + 1);
+            int tmp  = sequence[i];
+            sequence[i] = sequence[j];
+            sequence[j] = tmp;
+        }
+
+        // Step 3: convert each number to a file name.
+        String[] order = new String[TOTAL_FILES];
+        for (int i = 0; i < TOTAL_FILES; i++) {
+            order[i] = String.format("sample%02d.bmp", sequence[i]);
         }
         return order;
     }
 
     /**
-     * Runs MEASUREMENTS_PER_RUN timed round-trips for the given batchSize.
+     * Runs MEASUREMENTS_PER_RUN timed experiments for the given batchSize.
      * After all attempts the statistics are printed automatically.
      *
-     * Each round-trip:
-     *   1. Pick next batchSize files from the random order (wrapping).
-     *   2. Send "SEND" command + batch size + file names.
-     *   3. Receive all files in the batch.
-     *   4. Record RTT.
+     * Each attempt transfers ALL 10 BMP files from the server:
+     *   - Files are sent in groups of batchSize (last group may be smaller).
+     *   - The timer covers the entire 10-file transfer, not a single group.
+     *   - Example with batchSize=3: groups are [3 files, 3 files, 3 files, 1 file].
      *
-     * @param batchSize   number of files per single "SEND" round-trip
-     * @param randomOrder shuffled array of file names
+     * @param batchSize   number of files per individual SEND request (1–10)
+     * @param randomOrder shuffled array of all 10 file names
      */
     private void runExperiment(int batchSize, String[] randomOrder) throws IOException {
+        int numGroups = (int) Math.ceil((double) TOTAL_FILES / batchSize);
+
         System.out.println("\n========================================");
-        System.out.println(" Experiment: batch size = " + batchSize);
-        System.out.println(" " + MEASUREMENTS_PER_RUN + " round-trips");
+        System.out.printf(" Experiment: batch size = %d%n", batchSize);
+        System.out.printf(" %d files per SEND, %d SEND(s) per attempt%n",
+                batchSize, numGroups);
+        System.out.printf(" %d attempts total%n", MEASUREMENTS_PER_RUN);
         System.out.println("========================================");
 
         double minRTT   = Double.MAX_VALUE;
         double maxRTT   = Double.NEGATIVE_INFINITY;
         double sumRTT   = 0.0;
         double sumSqRTT = 0.0;
-        int    counted  = 0;   // successful measurements
-        int    fileIdx  = 0;   // rolling index into randomOrder
+        int    counted  = 0;   // successful attempts
 
         for (int attempt = 1; attempt <= MEASUREMENTS_PER_RUN; attempt++) {
+            System.out.printf("%nAttempt %d – transferring all %d files in groups of %d...%n",
+                    attempt, TOTAL_FILES, batchSize);
 
-            // Select batchSize files in random order (wrap around if needed).
-            String[] batchFiles = new String[batchSize];
-            for (int i = 0; i < batchSize; i++) {
-                batchFiles[i] = randomOrder[fileIdx % TOTAL_FILES];
-                fileIdx++;
-            }
-
-            System.out.printf("%nAttempt %d – requesting: %s%n",
-                    attempt, Arrays.toString(batchFiles));
-
-            // ---- start RTT timer ----
+            // ---- start RTT timer (covers the full 10-file transfer) ----
             long startNano = System.nanoTime();
 
-            // Send "SEND" + batch size + file names.
-            dataOut.writeUTF("SEND");
-            dataOut.writeInt(batchSize);
-            for (String fname : batchFiles) {
-                dataOut.writeUTF(fname);
-            }
-            dataOut.flush();
+            boolean attemptOk = true;
+            int fileIdx = 0; // index into randomOrder for this attempt
 
-            // Receive every file in this batch.
-            boolean batchOk = true;
-            for (int i = 0; i < batchSize; i++) {
-                String status = dataIn.readUTF();
-
-                if (status.equals("FILE_FOUND")) {
-                    String receivedName = dataIn.readUTF();
-                    if (!receiveFile(receivedName)) {
-                        batchOk = false;
-                    }
-                } else if (status.equals("FILE_ERROR")) {
-                    String errMsg = dataIn.readUTF();
-                    System.out.println("  Error from server: " + errMsg);
-                    batchOk = false;
-                } else {
-                    // Unexpected token (e.g., "Please type a different command")
-                    System.out.println("  Unexpected server response: " + status);
-                    batchOk = false;
+            // Loop until all 10 files have been requested.
+            while (fileIdx < TOTAL_FILES) {
+                // Build next group (may be smaller than batchSize for the last group).
+                int groupSize = Math.min(batchSize, TOTAL_FILES - fileIdx);
+                String[] groupFiles = new String[groupSize];
+                for (int i = 0; i < groupSize; i++) {
+                    groupFiles[i] = randomOrder[fileIdx++];
                 }
-            }
+
+                System.out.printf("  Requesting group %s%n", Arrays.toString(groupFiles));
+
+                // Send "SEND" + groupSize + file names for this group.
+                dataOut.writeUTF("SEND");
+                dataOut.writeInt(groupSize);
+                for (String fname : groupFiles) {
+                    dataOut.writeUTF(fname);
+                }
+                dataOut.flush();
+
+                // Receive every file in this group.
+                for (int i = 0; i < groupSize; i++) {
+                    String status = dataIn.readUTF();
+
+                    if (status.equals("FILE_FOUND")) {
+                        String receivedName = dataIn.readUTF();
+                        if (!receiveFile(receivedName)) {
+                            attemptOk = false;
+                        }
+                    } else if (status.equals("FILE_ERROR")) {
+                        String errMsg = dataIn.readUTF();
+                        System.out.println("  Error from server: " + errMsg);
+                        attemptOk = false;
+                    } else {
+                        System.out.println("  Unexpected server response: " + status);
+                        attemptOk = false;
+                    }
+                }
+            } // end while (all 10 files sent)
 
             // ---- stop RTT timer ----
             long endNano = System.nanoTime();
             double rttMs = (endNano - startNano) / 1_000_000.0;
 
-            System.out.printf("  RTT: %.3f ms%n", rttMs);
+            System.out.printf("  RTT (all %d files): %.3f ms%n", TOTAL_FILES, rttMs);
 
-            if (batchOk) {
+            if (attemptOk) {
                 counted++;
                 sumRTT   += rttMs;
                 sumSqRTT += rttMs * rttMs;
                 if (rttMs < minRTT) minRTT = rttMs;
                 if (rttMs > maxRTT) maxRTT = rttMs;
+            } else {
+                System.out.println("  Attempt had errors – excluded from statistics.");
             }
         }
 
@@ -289,7 +304,8 @@ public class client {
                                   double sum, double sumSq) {
         System.out.println("\n============================================");
         System.out.println(" RTT Statistics – Batch Size " + batchSz
-                + "  (" + count + " measurement(s))");
+                + "  (all " + TOTAL_FILES + " files per attempt)"
+                + "  [" + count + " successful]");
         System.out.println("============================================");
         if (count == 0) {
             System.out.println(" No successful measurements to report.");
